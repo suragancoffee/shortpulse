@@ -89,17 +89,23 @@ export interface LinkAnalytics extends AnalyticsSummary {
   link: Link
 }
 
+/** `memory_fallback`: Redis is configured but unreachable, so the in-process LRU is serving. */
+export type CacheMode = 'redis' | 'memory' | 'memory_fallback'
+
 export interface Metrics {
   cache: {
     backend: string
     hits: number
     misses: number
     hit_rate: number
-    size: number
-    max_size: number
+    /** null when Redis is the active backend (Redis manages its own memory). */
+    size: number | null
+    max_size: number | null
     ttl_seconds: number
-    evictions: number
+    evictions: number | null
   }
+  cache_backend: CacheMode
+  redis_connected: boolean
   sse_subscribers: number
   uptime_seconds: number
 }

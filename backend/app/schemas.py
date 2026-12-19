@@ -160,21 +160,34 @@ class LinkAnalyticsOut(AnalyticsSummary):
 
 
 # ---------- system ----------
+CacheMode = Literal["redis", "memory", "memory_fallback"]
+
+
 class CacheStats(BaseModel):
-    backend: str
+    backend: str = Field(description="Implementation serving reads right now (RedisLinkCache / TTLLRUCache)")
     hits: int
     misses: int
     hit_rate: float = Field(description="hits / (hits + misses), 0..1")
-    size: int
-    max_size: int
+    size: int | None = Field(description="Entries in the in-memory cache; null for Redis")
+    max_size: int | None
     ttl_seconds: float
-    evictions: int
+    evictions: int | None
 
 
 class MetricsOut(BaseModel):
     cache: CacheStats
+    cache_backend: CacheMode = Field(
+        description="`redis`: shared Redis cache · `memory`: REDIS_URL not set · "
+        "`memory_fallback`: Redis configured but unreachable, serving from the in-process LRU"
+    )
+    redis_connected: bool
     sse_subscribers: int
     uptime_seconds: float
+
+
+class HealthOut(BaseModel):
+    status: Literal["ok", "degraded"] = Field(description="`degraded` = running on the in-memory fallback")
+    redis: Literal["disabled", "connected", "unavailable"]
 
 
 class ErrorOut(BaseModel):

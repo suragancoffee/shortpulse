@@ -1,13 +1,18 @@
+import json
+import logging
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Generic, TypeVar
 
 from .config import settings
+from .redis_conn import RedisConnection, redis_conn
+
+log = logging.getLogger(__name__)
 
 V = TypeVar("V")
 
@@ -29,6 +34,11 @@ class CacheBackend(ABC, Generic[V]):
 
     @abstractmethod
     def stats(self) -> dict: ...
+
+
+def _hit_rate(hits: int, misses: int) -> float:
+    total = hits + misses
+    return round(hits / total, 4) if total else 0.0
 
 
 class TTLLRUCache(CacheBackend[V]):
@@ -76,12 +86,11 @@ class TTLLRUCache(CacheBackend[V]):
 
     def stats(self) -> dict:
         with self._lock:
-            total = self.hits + self.misses
             return {
                 "backend": type(self).__name__,
                 "hits": self.hits,
                 "misses": self.misses,
-                "hit_rate": round(self.hits / total, 4) if total else 0.0,
+                "hit_rate": _hit_rate(self.hits, self.misses),
                 "size": len(self._data),
                 "max_size": self.max_size,
                 "ttl_seconds": self.ttl_seconds,
@@ -102,4 +111,120 @@ class CachedLink:
     expires_at: datetime | None
 
 
-link_cache: CacheBackend[CachedLink] = TTLLRUCache(settings.cache_max_size, settings.cache_ttl_seconds)
+    def to_json(self) -> str:
+        data = asdict(self)
+        data["expires_at"] = self.expires_at.isoformat() if self.expires_at else None
+        return json.dumps(data)
+
+    @classmethod
+    def from_json(cls, raw: str) -> "CachedLink":
+        data = json.loads(raw)
+        if data["expires_at"]:
+            data["expires_at"] = datetime.fromisoformat(data["expires_at"])
+        return cls(**data)
+
+
+class RedisLinkCache(CacheBackend[CachedLink]):
+    """Redis cache shared by every API instance: `shortpulse:link:{code}` -> JSON, expiring via Redis TTL.
+    Raises redis.RedisError on failure; FallbackCache decides what to do about it.
+
+    shortcut: hit/miss counters are per process; with several workers use Redis INCR for global numbers.
+    """
+
+    PREFIX = "shortpulse:link:"
+
+    def __init__(self, conn: RedisConnection, ttl_seconds: float):
+        self._conn = conn
+        self.ttl_seconds = ttl_seconds
+        self.hits = self.misses = 0
+
+    @property
+    def _redis(self):  # noqa: ANN202
+        assert self._conn.client is not None, "RedisLinkCache needs a Redis client"
+        return self._conn.client
+
+    def get(self, key: str) -> CachedLink | None:
+        raw = self._redis.get(self.PREFIX + key)
+        if raw is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return CachedLink.from_json(raw)
+
+    def set(self, key: str, value: CachedLink) -> None:
+        self._redis.set(self.PREFIX + key, value.to_json(), ex=max(1, round(self.ttl_seconds)))
+
+    def delete(self, key: str) -> None:
+        self._redis.delete(self.PREFIX + key)
+
+    def clear(self) -> None:
+        keys = list(self._redis.scan_iter(match=self.PREFIX + "*", count=500))
+        if keys:
+            self._redis.delete(*keys)
+        self.hits = self.misses = 0
+
+    def stats(self) -> dict:
+        return {
+            "backend": type(self).__name__,
+            "hits": self.hits,
+            "misses": self.misses,
+            "hit_rate": _hit_rate(self.hits, self.misses),
+            "size": None,  # Redis manages memory/eviction itself (maxmemory policy)
+            "max_size": None,
+            "ttl_seconds": self.ttl_seconds,
+            "evictions": None,
+        }
+
+
+class FallbackCache(CacheBackend[V]):
+    """Uses Redis when it is configured and reachable, the in-process LRU otherwise.
+    A Redis error never reaches the caller: the operation is served by the in-memory cache instead.
+
+    Both caches are emptied whenever Redis goes down or comes back: entries written while the other side
+    was active may have missed an invalidation (e.g. a link disabled during the outage), and serving a
+    disabled link is worse than one extra DB read.
+    """
+
+    def __init__(self, primary: CacheBackend[V], memory: CacheBackend[V], conn: RedisConnection):
+        self.primary = primary
+        self.memory = memory
+        self._conn = conn
+        self.hits = self.misses = 0
+        conn.on_change(self._on_redis_change)
+
+    def _on_redis_change(self, up: bool) -> None:
+        self.memory.clear()
+        if up:
+            self.primary.clear()
+
+    def get(self, key: str) -> V | None:
+        value = self._conn.run(lambda: self.primary.get(key), lambda: self.memory.get(key))
+        if value is None:
+            self.misses += 1
+        else:
+            self.hits += 1
+        return value
+
+    def set(self, key: str, value: V) -> None:
+        self._conn.run(lambda: self.primary.set(key, value), lambda: self.memory.set(key, value))
+
+    def delete(self, key: str) -> None:
+        self.memory.delete(key)  # cheap, and covers an entry left from an earlier fallback period
+        self._conn.run(lambda: self.primary.delete(key), lambda: None)
+
+    def clear(self) -> None:
+        self.memory.clear()
+        self._conn.run(self.primary.clear, lambda: None)
+        self.hits = self.misses = 0
+
+    def stats(self) -> dict:
+        active = self.primary if self._conn.mode == "redis" else self.memory
+        # Counters span both backends so the hit rate does not jump when the mode switches.
+        return active.stats() | {"hits": self.hits, "misses": self.misses, "hit_rate": _hit_rate(self.hits, self.misses)}
+
+
+link_cache: CacheBackend[CachedLink] = FallbackCache(
+    RedisLinkCache(redis_conn, settings.cache_ttl_seconds),
+    TTLLRUCache(settings.cache_max_size, settings.cache_ttl_seconds),
+    redis_conn,
+)

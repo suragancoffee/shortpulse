@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link as RouterLink } from 'react-router-dom'
 import { BarChart3, Database, Link2, MousePointerClick, TrendingUp } from 'lucide-react'
+import { CacheBackendBadge } from '../components/CacheBackendBadge'
 import { ChartSkeleton, ClicksChart, DeviceDonut, HorizontalBars } from '../components/Charts'
 import { KpiCard } from '../components/KpiCard'
 import { RecentClicksTable } from '../components/RecentClicksTable'
@@ -52,11 +53,12 @@ export function DashboardPage() {
         <KpiCard label="활성 링크" icon={Link2} loading={!o} value={formatNumber(o?.active_links ?? 0)} hint={o && `전체 ${formatNumber(o.total_links)}개 중`} />
         <KpiCard label="링크당 평균 클릭" icon={TrendingUp} loading={!o} value={formatNumber(o?.avg_clicks_per_link ?? 0)} hint="누적 기준" />
         <KpiCard
-          label="LRU 캐시 히트율"
+          label="캐시 히트율"
           icon={Database}
           loading={!cache}
           value={cache ? formatPercent(cache.hit_rate) : ''}
-          hint={cache && `hit ${formatNumber(cache.hits)} · miss ${formatNumber(cache.misses)} · ${cache.size}/${cache.max_size}`}
+          hint={cache && [`hit ${formatNumber(cache.hits)}`, `miss ${formatNumber(cache.misses)}`, cache.size !== null && `${cache.size}/${cache.max_size}`].filter(Boolean).join(' · ')}
+          badge={metrics.data && <CacheBackendBadge mode={metrics.data.cache_backend} />}
         />
       </div>
 

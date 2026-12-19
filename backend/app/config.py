@@ -16,6 +16,8 @@ class Settings:
     seed_demo: bool = _bool("SEED_DEMO", "true")
     cache_max_size: int = int(os.getenv("CACHE_MAX_SIZE", "1024"))
     cache_ttl_seconds: float = float(os.getenv("CACHE_TTL_SECONDS", "300"))
+    # Empty = in-memory cache and rate limiter only (single process). Set it to share them across instances.
+    redis_url: str = os.getenv("REDIS_URL", "")
 
 
 settings = Settings()

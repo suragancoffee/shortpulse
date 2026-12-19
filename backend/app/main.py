@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
 from .database import Base, SessionLocal, engine
+from .redis_conn import redis_conn
 from .routers import analytics, auth, links, redirect, system
 from .seed import seed_demo
 
@@ -19,6 +20,8 @@ async def lifespan(_app: FastAPI):
     if settings.seed_demo:
         with SessionLocal() as db:
             seed_demo(db)
+    if redis_conn.client is not None:
+        redis_conn.ping()  # sets the initial mode; a failure only logs a warning and starts in fallback
     yield
 
 
