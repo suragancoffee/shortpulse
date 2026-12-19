@@ -210,7 +210,10 @@ class FallbackCache(CacheBackend[V]):
 
     def delete(self, key: str) -> None:
         self.memory.delete(key)  # cheap, and covers an entry left from an earlier fallback period
-        self._conn.run(lambda: self.primary.delete(key), lambda: None)
+        # force: even while this instance's retry window is open, other instances may still be reading Redis,
+        # so a skipped DEL would leave them serving the old link until the TTL. If the DEL fails, the
+        # recovery flush removes the entry before this instance uses Redis again.
+        self._conn.run(lambda: self.primary.delete(key), lambda: None, force=True)
 
     def clear(self) -> None:
         self.memory.clear()

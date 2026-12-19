@@ -149,3 +149,41 @@ def test_rate_limiter_falls_back_when_redis_is_down():
     limiter = FallbackRateLimiter("x", limit=2, window_seconds=60,
                                   conn=RedisConnection(fakeredis.FakeRedis(server=server)))
     assert [limiter.hit("ip").allowed for _ in range(3)] == [True, True, False]  # in-memory limits still apply
+
+
+# ---------- security review regressions ----------
+def test_failed_recovery_flush_keeps_fallback_and_never_serves_stale(client, auth, make_link, redis_server, monkeypatch):
+    link = make_link(alias="ghub")
+    client.get("/r/ghub", follow_redirects=False)  # "active" snapshot cached in Redis
+    redis_server.connected = False
+    client.get("/r/ghub", follow_redirects=False)  # enter fallback
+    client.patch(f"/api/v1/links/{link['id']}", json={"is_active": False}, headers=auth)  # DEL can't reach Redis
+
+    # Redis comes back but the recovery flush fails (e.g. it drops again mid-SCAN).
+    real_clear, flush_fails = link_cache.primary.clear, [True]
+
+    def flaky_clear():
+        if flush_fails[0]:
+            raise redis.ConnectionError("flaky")
+        real_clear()
+
+    monkeypatch.setattr(link_cache.primary, "clear", flaky_clear)
+    redis_server.connected = True
+    assert client.get("/r/ghub", follow_redirects=False).status_code == 404  # not the stale Redis entry
+    assert redis_conn.mode == "memory_fallback"
+
+    flush_fails[0] = False  # flush works again -> recovery completes
+    assert client.get("/r/ghub", follow_redirects=False).status_code == 404
+    assert redis_conn.mode == "redis"
+
+
+def test_invalidation_reaches_redis_even_inside_retry_window(fake):
+    now = [0.0]
+    conn = RedisConnection(fake, retry_seconds=30, clock=lambda: now[0])
+    from app.cache import FallbackCache, TTLLRUCache
+
+    cache = FallbackCache(RedisLinkCache(conn, 300), TTLLRUCache(), conn)
+    cache.set("ghub", LINK)  # stored in Redis, shared with other instances
+    conn._mark_down(redis.ConnectionError("blip"))  # this instance's circuit opens; Redis itself is fine
+    cache.delete("ghub")
+    assert fake.get("shortpulse:link:ghub") is None  # other instances no longer see the old link

@@ -37,17 +37,18 @@ class RedisConnection:
         return "redis" if self.connected else "memory_fallback"
 
     def on_change(self, listener: Callable[[bool], None]) -> None:
-        """`listener(up)` runs when Redis recovers after a failure (True) or goes from up to down (False)."""
+        """`listener(up)` runs when Redis goes from up to down (False), and before Redis is used again after
+        a failure (True). A first connect at start-up is not a recovery and triggers nothing."""
         self._listeners.append(listener)
 
-    def run(self, redis_op: Callable[[], T], fallback: Callable[[], T]) -> T:
-        if self.client is not None and self._clock() >= self._down_until:
+    def run(self, redis_op: Callable[[], T], fallback: Callable[[], T], *, force: bool = False) -> T:
+        """`force=True` tries Redis even inside the retry window: for rare writes that must not be lost
+        (cache invalidation), paying one timeout is better than leaving a stale entry for other instances."""
+        if self.client is not None and (force or self._clock() >= self._down_until):
             try:
                 if not self.connected and self._down_until > 0:
-                    # Recovering: let listeners flush state that went stale during the outage *before*
-                    # this operation reads it.
                     self.client.ping()
-                    self._mark_up()
+                    self._recover()
                 result = redis_op()
             except redis.RedisError as exc:
                 self._mark_down(exc)
@@ -64,15 +65,20 @@ class RedisConnection:
             self._down_until = 0.0
             self.connected = False
 
+    def _recover(self) -> None:
+        """Runs recovery listeners (e.g. flush caches that may hold entries invalidated during the outage)
+        *before* Redis is marked usable. A RedisError here propagates: the recovery counts as failed and
+        requests keep using the fallback, so stale Redis data is never served."""
+        for listener in self._listeners:
+            listener(True)
+        self._mark_up()
+
     def _mark_up(self) -> None:
         with self._lock:
             if self.connected:
                 return
             self.connected = True
-            recovered = self._down_until > 0  # first connect at start-up is not a recovery
         log.info("Redis is reachable: using Redis for cache and rate limiting")
-        if recovered:
-            self._notify(True)
 
     def _mark_down(self, exc: Exception) -> None:
         with self._lock:
@@ -81,14 +87,8 @@ class RedisConnection:
         # Logged at most once per retry window, not once per request.
         log.warning("Redis unavailable (%s): falling back to in-memory for %ss", exc, self.retry_seconds)
         if was_up:
-            self._notify(False)
-
-    def _notify(self, up: bool) -> None:
-        for listener in self._listeners:
-            try:
-                listener(up)
-            except redis.RedisError as exc:  # a listener's own Redis call must not break the request
-                log.warning("Redis state listener failed: %s", exc)
+            for listener in self._listeners:
+                listener(False)  # down-listeners only touch in-process state
 
 
 def _client_from_settings() -> redis.Redis | None:
