@@ -27,6 +27,7 @@ class RedisConnection:
         self._clock = clock
         self._lock = threading.Lock()
         self._down_until = 0.0
+        self._failures = 0  # generation counter: bumped by every failure, under the lock
         self.connected = False
         self._listeners: list[Callable[[bool], None]] = []
 
@@ -45,16 +46,24 @@ class RedisConnection:
         """`force=True` tries Redis even inside the retry window: for rare writes that must not be lost
         (cache invalidation), paying one timeout is better than leaving a stale entry for other instances."""
         if self.client is not None and (force or self._clock() >= self._down_until):
+            generation = self._failures
             try:
                 if not self.connected and self._down_until > 0:
+                    # Recovering: flush state that may have gone stale during the outage *before* Redis is
+                    # used again. A RedisError here means the recovery failed and the fallback keeps serving.
                     self.client.ping()
-                    self._recover()
+                    for listener in self._listeners:
+                        listener(True)
+                    if not self._mark_up(generation, recovered=True):
+                        return fallback()
                 result = redis_op()
             except redis.RedisError as exc:
                 self._mark_down(exc)
             else:
-                self._mark_up()
-                return result
+                if self._mark_up(generation):
+                    return result
+                # Another thread recorded a failure while this op ran: invalidations may have been dropped
+                # meanwhile, so neither trust this result nor let it mark Redis healthy without a recovery.
         return fallback()
 
     def ping(self) -> bool:
@@ -65,23 +74,23 @@ class RedisConnection:
             self._down_until = 0.0
             self.connected = False
 
-    def _recover(self) -> None:
-        """Runs recovery listeners (e.g. flush caches that may hold entries invalidated during the outage)
-        *before* Redis is marked usable. A RedisError here propagates: the recovery counts as failed and
-        requests keep using the fallback, so stale Redis data is never served."""
-        for listener in self._listeners:
-            listener(True)
-        self._mark_up()
-
-    def _mark_up(self) -> None:
+    def _mark_up(self, generation: int, recovered: bool = False) -> bool:
+        """Returns whether Redis may be used. After any failure, only a completed recovery (flush done)
+        can bring it back; a plain successful call cannot."""
         with self._lock:
+            if self._failures != generation:
+                return False
             if self.connected:
-                return
+                return True
+            if self._down_until > 0 and not recovered:
+                return False
             self.connected = True
         log.info("Redis is reachable: using Redis for cache and rate limiting")
+        return True
 
     def _mark_down(self, exc: Exception) -> None:
         with self._lock:
+            self._failures += 1
             self._down_until = self._clock() + self.retry_seconds
             was_up, self.connected = self.connected, False
         # Logged at most once per retry window, not once per request.

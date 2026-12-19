@@ -187,3 +187,21 @@ def test_invalidation_reaches_redis_even_inside_retry_window(fake):
     conn._mark_down(redis.ConnectionError("blip"))  # this instance's circuit opens; Redis itself is fine
     cache.delete("ghub")
     assert fake.get("shortpulse:link:ghub") is None  # other instances no longer see the old link
+
+
+def test_failure_during_an_inflight_call_forces_a_recovery(fake):
+    """Thread A's call is in flight when thread B records a failure: A's success must not mark Redis
+    healthy (that would skip the recovery flush), and A's result is not trusted."""
+    conn = RedisConnection(fake, retry_seconds=0)
+    flushes = []
+    conn.on_change(lambda up: up and flushes.append(1))
+    assert conn.run(lambda: "redis", lambda: "memory") == "redis"  # healthy
+
+    def op_racing_with_a_failure():
+        conn._mark_down(redis.ConnectionError("thread B failed"))  # happens while this op runs
+        return "redis"
+
+    assert conn.run(op_racing_with_a_failure, lambda: "memory") == "memory"
+    assert conn.mode == "memory_fallback" and flushes == []
+    assert conn.run(lambda: "redis", lambda: "memory") == "redis"  # next call goes through recovery...
+    assert flushes == [1] and conn.mode == "redis"  # ...which flushed before using Redis again
