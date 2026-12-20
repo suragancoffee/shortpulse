@@ -27,7 +27,9 @@ services:
     build: ./backend
     environment:
       DATABASE_URL: postgresql+psycopg://shortpulse:shortpulse@db:5432/shortpulse
-      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      # Empty -> the backend generates a random key at start-up. Set it (e.g. in a .env file next to this
+      # compose file) to keep logins across restarts: python -c "import secrets; print(secrets.token_urlsafe(32))"
+      SECRET_KEY: ${SECRET_KEY:-}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
       CORS_ORIGINS: http://localhost:8080
       SEED_DEMO: "true"

@@ -31,7 +31,9 @@ export function LinkEditModal({ link, onClose, onSaved }: { link: Link | null; o
       const updated = await api.updateLink(link.id, {
         url: url.trim(),
         title: title.trim() || null,
-        expires_at: localInputToIso(expires) ?? null,
+        // Only send an expiry the user actually changed: re-sending an already-past one is rejected (422),
+        // which made expired links impossible to edit.
+        ...(expires !== isoToLocalInput(link.expires_at) && { expires_at: localInputToIso(expires) ?? null }),
       })
       onSaved(updated)
       toast('success', '링크를 수정했습니다', '리다이렉트 캐시도 즉시 무효화되었습니다')

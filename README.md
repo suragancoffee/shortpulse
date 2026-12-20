@@ -220,7 +220,7 @@ npm run dev      # http://localhost:5173 (/api, /r 는 8000번으로 프록시)
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `DATABASE_URL` | `sqlite:///./shortpulse.db` | 예: `postgresql+psycopg://user:pw@host:5432/db` |
-| `SECRET_KEY` | 개발용 값 | JWT 서명 및 IP HMAC 키 (**운영 시 반드시 변경**) |
+| `SECRET_KEY` | *(비어 있음 → 실행할 때마다 무작위 생성)* | JWT 서명 및 IP HMAC 키. 고정 기본값이 없어 공개 저장소에서 키가 노출되지 않습니다. 재시작 후에도 로그인을 유지하거나 여러 인스턴스를 띄우려면 반드시 설정하세요 |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | 단축 URL 생성에 쓰는 도메인 |
 | `CORS_ORIGINS` | `http://localhost:5173` | 쉼표로 구분 |
 | `SEED_DEMO` | `true` | 데모 데이터 시딩 여부 |
