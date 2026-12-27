@@ -1,5 +1,7 @@
 from datetime import timedelta
 
+import pytest
+
 from app.cache import link_cache
 from app.events import broadcaster
 from app.models import utcnow
@@ -61,6 +63,25 @@ def test_deactivate_invalidates_cache(client, auth, make_link):
     assert client.get("/r/ghub", follow_redirects=False).status_code == 404
     client.patch(f"/api/v1/links/{link['id']}", json={"is_active": True}, headers=auth)
     assert client.get("/r/ghub", follow_redirects=False).status_code == 302
+
+
+@pytest.mark.parametrize("backend", ["memory", "redis", "redis_fails_on_delete"])
+def test_disable_during_a_cache_miss_is_not_overwritten(client, auth, make_link, monkeypatch, request, backend):
+    """미스 요청이 DB를 읽은 뒤 캐시에 쓰기 직전에 링크가 비활성화되는 순서를 강제로 만든다."""
+    server = request.getfixturevalue("redis_server") if backend != "memory" else None
+    link = make_link(alias="ghub")
+    real_set = link_cache.set
+
+    def disable_then_set(key, value):
+        monkeypatch.setattr(link_cache, "set", real_set)
+        if backend == "redis_fails_on_delete":
+            server.connected = False
+        client.patch(f"/api/v1/links/{link['id']}", json={"is_active": False}, headers=auth)
+        real_set(key, value)
+
+    monkeypatch.setattr(link_cache, "set", disable_then_set)
+    assert client.get("/r/ghub", follow_redirects=False).status_code == 302  # 비활성화 전에 DB를 읽은 요청
+    assert client.get("/r/ghub", follow_redirects=False).status_code == 404
 
 
 def test_url_change_invalidates_cache(client, auth, make_link):
