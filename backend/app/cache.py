@@ -16,6 +16,10 @@ log = logging.getLogger(__name__)
 
 V = TypeVar("V")
 
+# 삭제한 키에 남기는 "방금 바뀜" 표시의 수명. 그동안 set()을 막아, 변경 전에 DB를 읽은 요청이 옛 값을 되살리지 못한다.
+# shortcut: DB 읽기부터 set()까지 이 시간을 넘거나 그 사이 Redis 복구 flush가 겹치면 TTL까지 옛 값이 남을 수 있다. 그것도 막아야 하면 버전 비교로 교체.
+TOMBSTONE_SECONDS = 10
+
 
 class CacheBackend(ABC, Generic[V]):
     """Cache contract. Swap TTLLRUCache for a Redis-backed implementation without touching callers."""
@@ -51,7 +55,7 @@ class TTLLRUCache(CacheBackend[V]):
         self.max_size = max_size
         self.ttl_seconds = ttl_seconds
         self._clock = clock
-        self._data: OrderedDict[str, tuple[float, V]] = OrderedDict()
+        self._data: OrderedDict[str, tuple[float, V | None]] = OrderedDict()
         self._lock = threading.Lock()
         self.hits = self.misses = self.evictions = 0
 
@@ -64,20 +68,29 @@ class TTLLRUCache(CacheBackend[V]):
                 self.misses += 1
                 return None
             self._data.move_to_end(key)
+            if item[1] is None:  # 삭제 표시
+                self.misses += 1
+                return None
             self.hits += 1
             return item[1]
 
     def set(self, key: str, value: V) -> None:
         with self._lock:
-            self._data[key] = (self._clock() + self.ttl_seconds, value)
-            self._data.move_to_end(key)
-            while len(self._data) > self.max_size:
-                self._data.popitem(last=False)
-                self.evictions += 1
+            item = self._data.get(key)
+            if item is not None and item[1] is None and item[0] > self._clock():
+                return  # 방금 삭제된 키: 옛 값일 수 있으므로 저장하지 않는다
+            self._put(key, value, self.ttl_seconds)
+
+    def _put(self, key: str, value: V | None, ttl_seconds: float) -> None:
+        self._data[key] = (self._clock() + ttl_seconds, value)
+        self._data.move_to_end(key)
+        while len(self._data) > self.max_size:
+            self._data.popitem(last=False)
+            self.evictions += 1
 
     def delete(self, key: str) -> None:
         with self._lock:
-            self._data.pop(key, None)
+            self._put(key, None, TOMBSTONE_SECONDS)
 
     def clear(self) -> None:
         with self._lock:
@@ -145,17 +158,17 @@ class RedisLinkCache(CacheBackend[CachedLink]):
 
     def get(self, key: str) -> CachedLink | None:
         raw = self._redis.get(self.PREFIX + key)
-        if raw is None:
+        if not raw:  # 없음 또는 삭제 표시(빈 문자열)
             self.misses += 1
             return None
         self.hits += 1
         return CachedLink.from_json(raw)
 
     def set(self, key: str, value: CachedLink) -> None:
-        self._redis.set(self.PREFIX + key, value.to_json(), ex=max(1, round(self.ttl_seconds)))
+        self._redis.set(self.PREFIX + key, value.to_json(), ex=max(1, round(self.ttl_seconds)), nx=True)
 
     def delete(self, key: str) -> None:
-        self._redis.delete(self.PREFIX + key)
+        self._redis.set(self.PREFIX + key, "", ex=TOMBSTONE_SECONDS)
 
     def clear(self) -> None:
         keys = list(self._redis.scan_iter(match=self.PREFIX + "*", count=500))
@@ -209,11 +222,11 @@ class FallbackCache(CacheBackend[V]):
         self._conn.run(lambda: self.primary.set(key, value), lambda: self.memory.set(key, value))
 
     def delete(self, key: str) -> None:
-        self.memory.delete(key)  # cheap, and covers an entry left from an earlier fallback period
         # force: even while this instance's retry window is open, other instances may still be reading Redis,
-        # so a skipped DEL would leave them serving the old link until the TTL. If the DEL fails, the
+        # so a skipped invalidation would leave them serving the old link until the TTL. If it fails, the
         # recovery flush removes the entry before this instance uses Redis again.
         self._conn.run(lambda: self.primary.delete(key), lambda: None, force=True)
+        self.memory.delete(key)  # 반드시 마지막: 위에서 Redis가 실패하면 memory.clear()가 표시까지 지운다
 
     def clear(self) -> None:
         self.memory.clear()

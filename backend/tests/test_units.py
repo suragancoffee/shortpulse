@@ -30,6 +30,18 @@ def test_ttl_expiry():
                                             "max_size": 10, "ttl_seconds": 5, "evictions": 0}
 
 
+def test_delete_blocks_writes_only_briefly():
+    now = [0.0]
+    c = TTLLRUCache(max_size=10, ttl_seconds=60, clock=lambda: now[0])
+    c.set("k", "old")
+    c.delete("k")
+    c.set("k", "old")  # 삭제 전에 읽은 값이 늦게 도착
+    assert c.get("k") is None
+    now[0] = 10
+    c.set("k", "new")
+    assert c.get("k") == "new"
+
+
 def test_cache_thread_safety():
     c = TTLLRUCache(max_size=50, ttl_seconds=60)
 

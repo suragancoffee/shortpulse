@@ -63,7 +63,7 @@ def test_redirects_use_redis_and_invalidate_it(client, auth, make_link, redis_se
     assert redis_conn.client.exists("shortpulse:link:ghub")
 
     client.patch(f"/api/v1/links/{link['id']}", json={"is_active": False}, headers=auth)
-    assert not redis_conn.client.exists("shortpulse:link:ghub")  # DEL on update
+    assert redis_conn.client.get("shortpulse:link:ghub") == ""  # 수정 시 삭제 표시로 교체
     assert client.get("/r/ghub", follow_redirects=False).status_code == 404
 
 
@@ -186,7 +186,7 @@ def test_invalidation_reaches_redis_even_inside_retry_window(fake):
     cache.set("ghub", LINK)  # stored in Redis, shared with other instances
     conn._mark_down(redis.ConnectionError("blip"))  # this instance's circuit opens; Redis itself is fine
     cache.delete("ghub")
-    assert fake.get("shortpulse:link:ghub") is None  # other instances no longer see the old link
+    assert fake.get("shortpulse:link:ghub") == ""  # other instances no longer see the old link
 
 
 def test_failure_during_an_inflight_call_forces_a_recovery(fake):
